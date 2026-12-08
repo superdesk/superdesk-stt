@@ -30,35 +30,6 @@ def _get_publication_window_utc(
     return start_local.astimezone(timezone.utc), current_time.astimezone(timezone.utc)
 
 
-def _get_additional_items(
-    items: List[Dict[str, Any]],
-    extra_items: List[Dict[str, Any]],
-) -> List[Dict[str, Any]]:
-    """Return extra planning rows whose IDs are absent from the main selection."""
-
-    additional = []
-    seen_ids = {
-        str(item.get("_id"))
-        for item in items
-        if isinstance(item, dict) and item.get("_id")
-    }
-
-    for item in extra_items or []:
-        if not isinstance(item, dict):
-            continue
-        item_id = item.get("_id")
-        if not item_id:
-            additional.append(item)
-            continue
-        normalized_item_id = str(item_id)
-        if normalized_item_id in seen_ids:
-            continue
-        seen_ids.add(normalized_item_id)
-        additional.append(item)
-
-    return additional
-
-
 def _get_recently_published_planning_items(
     window: Tuple[datetime, datetime],
 ) -> List[Dict[str, Any]]:
@@ -215,23 +186,23 @@ def enrich_oikaisut_korjaukset_for_export(
     """
     Enrich and filter oikaisut_korjaukset items for export.
     Always returns oikaisut and korjaukset arrays even if they are empty.
-    Include recent publications linked to planning items outside the selection.
+    Look up recent publications independently of the planning selection.
     Args:
         items (List[Dict[str, Any]]): List of planning items.
     Returns:
         Dict[str, List[Dict[str, Any]]]: Dictionary with two keys: oikaisut and korjaukset.
     """
-    rows = items or []
     window = _get_publication_window_utc()
-    additional_rows = _get_additional_items(rows, _get_recently_published_planning_items(window))
-    grouped = _group_items_by_type(rows)
-    additional_grouped = _group_items_by_type(additional_rows, window)
+    recent_rows = _get_recently_published_planning_items(window)
+    selected_grouped = _group_items_by_type(items or [])
+    # Older oikaisut can suppress recent korjaukset in the selected-plan pass.
+    recent_grouped = _group_items_by_type(recent_rows, window)
 
     # Different planning rows can link to the same published version.
     seen_version_ids = set()
-    result: Dict[str, List[Dict[str, Any]]] = {kind: [] for kind in grouped}
-    for kind in grouped:
-        for row in grouped[kind] + additional_grouped[kind]:
+    result: Dict[str, List[Dict[str, Any]]] = {kind: [] for kind in selected_grouped}
+    for kind in selected_grouped:
+        for row in selected_grouped[kind] + recent_grouped[kind]:
             version_id = row["corrected_published_item"].get("_id")
             if version_id in seen_version_ids:
                 continue

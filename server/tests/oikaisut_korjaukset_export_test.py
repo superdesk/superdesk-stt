@@ -42,7 +42,6 @@ class OikaisutKorjauksetExportTestCase(unittest.TestCase):
         mock_get_recent_items.return_value = [
             {"_id": "selected-plan"},
             {"_id": "additional-plan"},
-            {"_id": "additional-plan"},
         ]
         deliveries = {
             "selected-plan": [{"item_id": "story"}, {"item_id": "story"}],
@@ -80,14 +79,18 @@ class OikaisutKorjauksetExportTestCase(unittest.TestCase):
 
         mock_find_many.side_effect = find_many
 
-        result = enrich_items.enrich_oikaisut_korjaukset_for_export([{"_id": "selected-plan"}])
+        result = enrich_items.enrich_oikaisut_korjaukset_for_export(
+            [{"_id": "selected-plan"}]
+        )
 
         mock_get_recent_items.assert_called_once_with(_WINTER_WINDOW)
         published_lookups = [
-            record for record in mock_find_many.call_args_list if record.args[0] == "published"
+            record
+            for record in mock_find_many.call_args_list
+            if record.args[0] == "published"
         ]
         self.assertEqual(
-            ["story", "story", "other-story"],
+            ["story", "story", "story", "other-story"],
             [record.args[1]["item_id"] for record in published_lookups],
         )
         for record in published_lookups:
@@ -98,7 +101,56 @@ class OikaisutKorjauksetExportTestCase(unittest.TestCase):
                 ("selected-plan", "story-correction-2"),
                 ("additional-plan", "other-correction"),
             ],
-            [(row["_id"], row["corrected_published_item"]["_id"]) for row in result["korjaukset"]],
+            [
+                (row["_id"], row["corrected_published_item"]["_id"])
+                for row in result["korjaukset"]
+            ],
+        )
+
+    @patch.object(enrich_items, "find_many")
+    @patch.object(enrich_items, "_get_recently_published_planning_items")
+    @patch.object(enrich_items, "datetime", wraps=datetime)
+    def test_old_oikaisu_does_not_hide_recent_korjaus_on_selected_plan(
+        self, clock, mock_get_recent_items, mock_find_many
+    ):
+        clock.now.return_value = _WINTER_WINDOW[1]
+        mock_get_recent_items.return_value = [{"_id": "selected-plan"}]
+        notice = {
+            "_id": "old-oikaisu",
+            "state": "published",
+            "genre": [{"qcode": "sttgenre:11"}],
+            "firstpublished": datetime(2026, 1, 13, 12, tzinfo=timezone.utc),
+        }
+        correction = {
+            "_id": "recent-korjaus",
+            "state": "corrected",
+            "versioncreated": _WINTER_WINDOW[0],
+        }
+
+        def find_many(resource, lookup, projection):
+            if resource == "delivery":
+                return [{"item_id": "notice"}, {"item_id": "story"}]
+            if lookup["item_id"] == "story":
+                return [correction]
+            published_window = lookup["$or"][1].get("firstpublished")
+            return [] if published_window else [notice]
+
+        mock_find_many.side_effect = find_many
+
+        result = enrich_items.enrich_oikaisut_korjaukset_for_export(
+            [{"_id": "selected-plan"}]
+        )
+
+        self.assertEqual(
+            {
+                "oikaisut": [
+                    {"_id": "selected-plan", "corrected_published_item": notice}
+                ],
+                "korjaukset": [
+                    {"_id": "selected-plan", "corrected_published_item": correction}
+                ],
+            },
+            result,
         )
 
     @patch.object(enrich_items, "_group_items_by_type")
@@ -147,9 +199,17 @@ class OikaisutKorjauksetExportTestCase(unittest.TestCase):
                 },
             ],
         }
-        collection = mock_get_app.return_value.wsgi.data.get_mongo_collection.return_value
-        oikaisu_plan = {"_id": "oikaisu", "planning_date": datetime(2026, 1, 12, tzinfo=timezone.utc)}
-        korjaus_plan = {"_id": "korjaus", "planning_date": datetime(2026, 1, 16, tzinfo=timezone.utc)}
+        collection = (
+            mock_get_app.return_value.wsgi.data.get_mongo_collection.return_value
+        )
+        oikaisu_plan = {
+            "_id": "oikaisu",
+            "planning_date": datetime(2026, 1, 12, tzinfo=timezone.utc),
+        }
+        korjaus_plan = {
+            "_id": "korjaus",
+            "planning_date": datetime(2026, 1, 16, tzinfo=timezone.utc),
+        }
         collection.aggregate.return_value = [{"_id": "oikaisu"}, {"_id": "korjaus"}]
         mock_find_planning.return_value = [oikaisu_plan.copy(), korjaus_plan.copy()]
         oikaisu = {
@@ -171,19 +231,31 @@ class OikaisutKorjauksetExportTestCase(unittest.TestCase):
         ]
 
         result = enrich_items.enrich_oikaisut_korjaukset_for_export(
-            [{"_id": "selected", "planning_date": datetime(2026, 2, 14, tzinfo=timezone.utc)}]
+            [
+                {
+                    "_id": "selected",
+                    "planning_date": datetime(2026, 2, 14, tzinfo=timezone.utc),
+                }
+            ]
         )
 
-        self.assertEqual({"$match": publication_filter}, collection.aggregate.call_args.args[0][0])
+        self.assertEqual(
+            {"$match": publication_filter}, collection.aggregate.call_args.args[0][0]
+        )
         self.assertEqual(
             ("planning", {"_id": {"$in": ["oikaisu", "korjaus"]}}),
             mock_find_planning.call_args.args,
         )
         published_lookups = [
-            record for record in mock_find_related.call_args_list if record.args[0] == "published"
+            record
+            for record in mock_find_related.call_args_list
+            if record.args[0] == "published"
         ]
         self.assertEqual(
-            [{"item_id": "notice", **publication_filter}, {"item_id": "story", **publication_filter}],
+            [
+                {"item_id": "notice", **publication_filter},
+                {"item_id": "story", **publication_filter},
+            ],
             [record.args[1] for record in published_lookups],
         )
         self.assertEqual(1, published_lookups[1].kwargs["projection"]["versioncreated"])
@@ -191,7 +263,8 @@ class OikaisutKorjauksetExportTestCase(unittest.TestCase):
             [{**oikaisu_plan, "corrected_published_item": oikaisu}], result["oikaisut"]
         )
         self.assertEqual(
-            [{**korjaus_plan, "corrected_published_item": corrected}], result["korjaukset"]
+            [{**korjaus_plan, "corrected_published_item": corrected}],
+            result["korjaukset"],
         )
 
 
