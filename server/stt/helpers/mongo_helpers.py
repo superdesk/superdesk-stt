@@ -2,7 +2,7 @@
 
 import logging
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from superdesk import get_resource_service
 from superdesk.core.app import get_current_async_app
@@ -297,6 +297,22 @@ def get_published_items_by_planning_id_and_genre_qcodes(
     return items
 
 
+def published_corrections_filter(
+    window: Optional[Tuple[datetime, datetime]] = None,
+) -> Dict[str, Any]:
+    """Match corrections, optionally limiting them by their send times."""
+    korjaus: Dict[str, Any] = {"state": "corrected"}
+    oikaisu: Dict[str, Any] = {"genre.qcode": "sttgenre:11"}
+    if window is not None:
+        start_dt, end_dt = window
+        interval = {"$gte": start_dt, "$lt": end_dt}
+        korjaus["versioncreated"] = interval
+        oikaisu["state"] = {"$ne": "corrected"}
+        oikaisu["firstpublished"] = interval
+
+    return {"$or": [korjaus, oikaisu], "profile": {"$ne": "nettiuutinen"}}
+
+
 def get_planning_items_with_published_corrections_between(
     start_dt: datetime,
     end_dt: datetime,
@@ -311,11 +327,9 @@ def get_planning_items_with_published_corrections_between(
         -> delivery.planning_id
         -> planning._id
 
-    Only published items whose ``firstpublished`` value is within the half-open
-    interval ``[start_dt, end_dt)`` are considered.
-    Matching published items must also satisfy the export rules for this feed:
-    either ``state == 'corrected'`` or ``genre.qcode == 'sttgenre:11'``, and
-    ``profile != 'nettiuutinen'``.
+    The send time must be in ``[start_dt, end_dt)``, using ``versioncreated``
+    for corrected versions and ``firstpublished`` for standalone oikaisut.
+    Items with the ``nettiuutinen`` profile are excluded.
     """
 
     if not start_dt or not end_dt or start_dt >= end_dt:
@@ -337,16 +351,7 @@ def get_planning_items_with_published_corrections_between(
         return []
 
     pipeline = [
-        {
-            "$match": {
-                "firstpublished": {"$gte": start_dt, "$lt": end_dt},
-                "$or": [
-                    {"state": "corrected"},
-                    {"genre.qcode": "sttgenre:11"},
-                ],
-                "profile": {"$ne": "nettiuutinen"},
-            }
-        },
+        {"$match": published_corrections_filter((start_dt, end_dt))},
         {"$project": {"item_id": 1, "_id": 0}},
         {
             "$lookup": {

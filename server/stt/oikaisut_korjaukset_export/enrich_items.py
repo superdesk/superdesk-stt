@@ -1,14 +1,13 @@
-from datetime import date, datetime, time, timedelta, timezone
+from datetime import datetime, time, timedelta, timezone
 from typing import Dict, List, Any, Optional, Tuple
 import logging
 from zoneinfo import ZoneInfo
-
-from dateutil import parser
 
 from stt.constants import STT_TIMEZONE
 from stt.helpers.mongo_helpers import (
     find_many,
     get_planning_items_with_published_corrections_between,
+    published_corrections_filter,
 )
 from stt.helpers.template_helpers import exclude_drafts
 
@@ -17,110 +16,25 @@ logger = logging.getLogger(__name__)
 _HELSINKI = ZoneInfo(STT_TIMEZONE)
 
 
-def _get_previous_day_evening_window_utc(
+def _get_publication_window_utc(
     now: Optional[datetime] = None,
 ) -> Tuple[datetime, datetime]:
-    """Return the previous day's 20:00-00:00 Helsinki window in UTC."""
+    """Return the UTC interval from 20:00 yesterday in Helsinki until now."""
 
-    current_time = now
-    if current_time is None:
-        current_time = datetime.now(timezone.utc)
-    elif current_time.tzinfo is None:
+    current_time = now if now is not None else datetime.now(timezone.utc)
+    if current_time.tzinfo is None:
         current_time = current_time.replace(tzinfo=timezone.utc)
-    else:
-        current_time = current_time.astimezone(timezone.utc)
 
-    now_local = current_time.astimezone(_HELSINKI)
-    today_local = now_local.date()
-    previous_day_local = today_local - timedelta(days=1)
-
-    start_local = datetime.combine(
-        previous_day_local,
-        time(20, 0),
-        tzinfo=_HELSINKI,
-    )
-    end_local = datetime.combine(today_local, time.min, tzinfo=_HELSINKI)
-    return start_local.astimezone(timezone.utc), end_local.astimezone(timezone.utc)
+    yesterday = current_time.astimezone(_HELSINKI).date() - timedelta(days=1)
+    start_local = datetime.combine(yesterday, time(20, 0), tzinfo=_HELSINKI)
+    return start_local.astimezone(timezone.utc), current_time.astimezone(timezone.utc)
 
 
-def _merge_unique_items_by_id(
-    items: List[Dict[str, Any]],
-    extra_items: List[Dict[str, Any]],
+def _get_recently_published_planning_items(
+    window: Tuple[datetime, datetime],
 ) -> List[Dict[str, Any]]:
-    """Append extra planning items while preserving order and uniqueness."""
-
-    merged = list(items or [])
-    seen_ids = {
-        str(item.get("_id"))
-        for item in merged
-        if isinstance(item, dict) and item.get("_id")
-    }
-
-    for item in extra_items or []:
-        if not isinstance(item, dict):
-            continue
-        item_id = item.get("_id")
-        if not item_id:
-            merged.append(item)
-            continue
-        normalized_item_id = str(item_id)
-        if normalized_item_id in seen_ids:
-            continue
-        seen_ids.add(normalized_item_id)
-        merged.append(item)
-
-    return merged
-
-
-def _get_reference_datetime_from_items(
-    items: List[Dict[str, Any]],
-) -> Optional[datetime]:
-    """Return the latest valid planning_date from items as an aware UTC datetime."""
-
-    planning_datetimes: List[datetime] = []
-    for item in items or []:
-        if not isinstance(item, dict):
-            continue
-        planning_date = item.get("planning_date")
-        parsed = _parse_planning_date(planning_date)
-        if parsed is not None:
-            planning_datetimes.append(parsed)
-
-    if not planning_datetimes:
-        return None
-
-    return max(planning_datetimes)
-
-
-def _parse_planning_date(value: Any) -> Optional[datetime]:
-    """Parse a planning_date value into an aware UTC datetime."""
-
-    if isinstance(value, datetime):
-        parsed = value
-    elif isinstance(value, date):
-        parsed = datetime.combine(value, time.min, tzinfo=_HELSINKI)
-    elif isinstance(value, str):
-        try:
-            parsed = parser.isoparse(value)
-        except (TypeError, ValueError):
-            return None
-    else:
-        return None
-
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=_HELSINKI)
-
-    return parsed.astimezone(timezone.utc)
-
-
-def _get_previous_day_evening_items(
-    items: List[Dict[str, Any]],
-) -> List[Dict[str, Any]]:
-    reference_dt = _get_reference_datetime_from_items(items)
-    start_dt, end_dt = _get_previous_day_evening_window_utc(reference_dt)
     return get_planning_items_with_published_corrections_between(
-        start_dt,
-        end_dt,
+        *window,
         projection={
             "_id": 1,
             "anpa_category": 1,
@@ -157,33 +71,26 @@ def _is_oikaisu(item: Dict[str, Any]) -> bool:
     return False
 
 
-def _get_related_corrected_published_items(planning_id: str) -> List[Dict[str, Any]]:
+def _get_related_corrected_published_items(
+    planning_id: str, window: Optional[Tuple[datetime, datetime]] = None
+) -> List[Dict[str, Any]]:
     # first search from "delivery" collection by planning_id
     deliveries = find_many(
         "delivery",
         {"planning_id": planning_id, "item_state": "published"},
         projection={"item_id": 1, "_id": 0},
     )
-    # then loop through delivery results and get full items from
-    # "published" collection by matching item_id
+    # Look up all published versions once per linked article, in delivery order.
+    item_ids = dict.fromkeys(delivery.get("item_id") for delivery in deliveries)
     published_items = []
-    for delivery in deliveries:
-        item_id = delivery.get("item_id")
+    correction_filter = published_corrections_filter(window)
+    for item_id in item_ids:
         if item_id:
-            # include only items that have state "corrected" (Korjaus) or
-            # genre.qcode "sttgenre:11" (Oikaisu)
             items = find_many(
                 "published",
-                {
-                    "item_id": item_id,
-                    "$or": [
-                        {"state": "corrected"},  # Korjaus
-                        {"genre.qcode": "sttgenre:11"},  # Oikaisu
-                    ],
-                    # Ignore all items with profile "nettiuutinen"
-                    "profile": {"$ne": "nettiuutinen"},
-                },
+                {"item_id": item_id, **correction_filter},
                 projection={
+                    "_id": 1,
                     "anpa_category": 1,
                     "assignment_id": 1,
                     "body_html": 1,
@@ -199,6 +106,7 @@ def _get_related_corrected_published_items(planning_id: str) -> List[Dict[str, A
                     "operation": 1,
                     "item_id": 1,
                     "firstpublished": 1,
+                    "versioncreated": 1,
                 },
             )
             if items:
@@ -215,12 +123,14 @@ def _get_related_corrected_published_items(planning_id: str) -> List[Dict[str, A
     return published_items
 
 
-def _enrich_item(item: Dict[str, Any]) -> Dict[str, Any]:
+def _enrich_item(
+    item: Dict[str, Any], window: Optional[Tuple[datetime, datetime]] = None
+) -> Dict[str, Any]:
     # find related corrected published items
     planning_id = item.get("_id")
     if not planning_id:
         return item
-    related_items = _get_related_corrected_published_items(planning_id)
+    related_items = _get_related_corrected_published_items(planning_id, window)
     if related_items:
         item["related_corrected_published_items"] = related_items
         # if item has "internal_coverages" field,
@@ -231,7 +141,7 @@ def _enrich_item(item: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _group_items_by_type(
-    items: List[Dict[str, Any]],
+    items: List[Dict[str, Any]], window: Optional[Tuple[datetime, datetime]] = None
 ) -> Dict[str, List[Dict[str, Any]]]:
     oikaisut = []
     korjaukset = []
@@ -240,7 +150,7 @@ def _group_items_by_type(
     for item in items:
         # enrich item so we can check if it has
         # related corrected published items
-        item = _enrich_item(item)
+        item = _enrich_item(item, window)
         # loop item.related_corrected_published_items and check for "state"
         # if state is "corrected" then it should be put to "korjaukset" array
         # if state is not "corrected", then it should be put
@@ -276,16 +186,27 @@ def enrich_oikaisut_korjaukset_for_export(
     """
     Enrich and filter oikaisut_korjaukset items for export.
     Always returns oikaisut and korjaukset arrays even if they are empty.
-    Items include all planning items from certain time range.
-    We need to put them into two separate arrays: oikaisut and korjaukset based on item meta data.
+    Look up recent publications independently of the planning selection.
     Args:
         items (List[Dict[str, Any]]): List of planning items.
     Returns:
         Dict[str, List[Dict[str, Any]]]: Dictionary with two keys: oikaisut and korjaukset.
     """
-    rows = items or []
-    rows = _merge_unique_items_by_id(rows, _get_previous_day_evening_items(rows))
-    if not rows:
-        return {"oikaisut": [], "korjaukset": []}
-    rows_grouped = _group_items_by_type(rows)
-    return rows_grouped
+    window = _get_publication_window_utc()
+    recent_rows = _get_recently_published_planning_items(window)
+    selected_grouped = _group_items_by_type(items or [])
+    # Older oikaisut can suppress recent korjaukset in the selected-plan pass.
+    recent_grouped = _group_items_by_type(recent_rows, window)
+
+    # Different planning rows can link to the same published version.
+    seen_version_ids = set()
+    result: Dict[str, List[Dict[str, Any]]] = {kind: [] for kind in selected_grouped}
+    for kind in selected_grouped:
+        for row in selected_grouped[kind] + recent_grouped[kind]:
+            version_id = row["corrected_published_item"].get("_id")
+            if version_id in seen_version_ids:
+                continue
+            if version_id is not None:
+                seen_version_ids.add(version_id)
+            result[kind].append(row)
+    return result
