@@ -2,128 +2,196 @@ from datetime import datetime, timezone
 import unittest
 from unittest.mock import patch
 
+from stt.helpers import mongo_helpers
 from stt.oikaisut_korjaukset_export import enrich_items
 
-_PREVIOUS_DAY_EVENING_ITEMS_PATCH = (
-    "stt.oikaisut_korjaukset_export.enrich_items." "_get_previous_day_evening_items"
+_WINTER_WINDOW = (
+    datetime(2026, 1, 14, 18, tzinfo=timezone.utc),
+    datetime(2026, 1, 15, 12, tzinfo=timezone.utc),
 )
 
 
 class OikaisutKorjauksetExportTestCase(unittest.TestCase):
-    def test_reference_datetime_uses_latest_planning_date(self):
-        reference_dt = enrich_items._get_reference_datetime_from_items(
-            [
-                {"planning_date": "2026-01-14T00:00:00+0000"},
-                {"planning_date": datetime(2026, 1, 15, 0, 0, 0)},
-                {"planning_date": "invalid"},
-            ]
-        )
+    def test_publication_window_uses_helsinki_date_after_midnight(self):
+        now = datetime(2026, 1, 14, 22, 30, tzinfo=timezone.utc)
 
         self.assertEqual(
-            datetime(2026, 1, 14, 22, 0, 0, tzinfo=timezone.utc),
-            reference_dt,
+            (_WINTER_WINDOW[0], now),
+            enrich_items._get_publication_window_utc(now),
         )
 
-    def test_previous_day_evening_window_utc_in_winter(self):
-        now = datetime(2026, 1, 15, 12, 0, 0, tzinfo=timezone.utc)
-
-        start_dt, end_dt = enrich_items._get_previous_day_evening_window_utc(now)
-
+    def test_publication_window_utc_in_winter(self):
         self.assertEqual(
-            datetime(2026, 1, 14, 18, 0, 0, tzinfo=timezone.utc),
-            start_dt,
+            _WINTER_WINDOW, enrich_items._get_publication_window_utc(_WINTER_WINDOW[1])
         )
+
+    def test_publication_window_utc_in_summer(self):
+        now = datetime(2026, 7, 15, 12, tzinfo=timezone.utc)
         self.assertEqual(
-            datetime(2026, 1, 14, 22, 0, 0, tzinfo=timezone.utc),
-            end_dt,
+            (datetime(2026, 7, 14, 17, tzinfo=timezone.utc), now),
+            enrich_items._get_publication_window_utc(now),
         )
 
-    def test_previous_day_evening_window_utc_in_summer(self):
-        now = datetime(2026, 7, 15, 12, 0, 0, tzinfo=timezone.utc)
-
-        start_dt, end_dt = enrich_items._get_previous_day_evening_window_utc(now)
-
-        self.assertEqual(
-            datetime(2026, 7, 14, 17, 0, 0, tzinfo=timezone.utc),
-            start_dt,
-        )
-        self.assertEqual(
-            datetime(2026, 7, 14, 21, 0, 0, tzinfo=timezone.utc),
-            end_dt,
-        )
-
-    @patch("stt.oikaisut_korjaukset_export.enrich_items._group_items_by_type")
-    @patch(_PREVIOUS_DAY_EVENING_ITEMS_PATCH)
-    def test_enrich_merges_previous_day_items_without_duplicates(
-        self,
-        mock_get_previous_day_evening_items,
-        mock_group_items_by_type,
+    @patch.object(enrich_items, "find_many")
+    @patch.object(enrich_items, "_get_recently_published_planning_items")
+    @patch.object(enrich_items, "datetime", wraps=datetime)
+    def test_duplicate_deliveries_and_plans_keep_each_published_version_once(
+        self, clock, mock_get_recent_items, mock_find_many
     ):
-        today_items = [{"_id": "today-1"}]
-        mock_get_previous_day_evening_items.return_value = [
-            {"_id": "today-1"},
-            {"_id": "late-1"},
+        clock.now.return_value = _WINTER_WINDOW[1]
+        mock_get_recent_items.return_value = [
+            {"_id": "selected-plan"},
+            {"_id": "additional-plan"},
+            {"_id": "additional-plan"},
         ]
-        mock_group_items_by_type.return_value = {
-            "oikaisut": [],
-            "korjaukset": [],
+        deliveries = {
+            "selected-plan": [{"item_id": "story"}, {"item_id": "story"}],
+            "additional-plan": [{"item_id": "story"}, {"item_id": "other-story"}],
+        }
+        versions = {
+            "story": [
+                {
+                    "_id": "story-correction-1",
+                    "item_id": "story",
+                    "state": "corrected",
+                    "versioncreated": _WINTER_WINDOW[0],
+                },
+                {
+                    "_id": "story-correction-2",
+                    "item_id": "story",
+                    "state": "corrected",
+                    "versioncreated": datetime(2026, 1, 15, 1, tzinfo=timezone.utc),
+                },
+            ],
+            "other-story": [
+                {
+                    "_id": "other-correction",
+                    "item_id": "other-story",
+                    "state": "corrected",
+                    "versioncreated": datetime(2026, 1, 15, 2, tzinfo=timezone.utc),
+                },
+            ],
         }
 
-        enrich_items.enrich_oikaisut_korjaukset_for_export(today_items)
+        def find_many(resource, lookup, projection):
+            if resource == "delivery":
+                return deliveries[lookup["planning_id"]]
+            return versions[lookup["item_id"]]
 
-        mock_get_previous_day_evening_items.assert_called_once_with(today_items)
-        mock_group_items_by_type.assert_called_once_with(
-            [{"_id": "today-1"}, {"_id": "late-1"}]
+        mock_find_many.side_effect = find_many
+
+        result = enrich_items.enrich_oikaisut_korjaukset_for_export([{"_id": "selected-plan"}])
+
+        mock_get_recent_items.assert_called_once_with(_WINTER_WINDOW)
+        published_lookups = [
+            record for record in mock_find_many.call_args_list if record.args[0] == "published"
+        ]
+        self.assertEqual(
+            ["story", "story", "other-story"],
+            [record.args[1]["item_id"] for record in published_lookups],
+        )
+        for record in published_lookups:
+            self.assertEqual(1, record.kwargs["projection"]["_id"])
+        self.assertEqual(
+            [
+                ("selected-plan", "story-correction-1"),
+                ("selected-plan", "story-correction-2"),
+                ("additional-plan", "other-correction"),
+            ],
+            [(row["_id"], row["corrected_published_item"]["_id"]) for row in result["korjaukset"]],
         )
 
-    @patch("stt.oikaisut_korjaukset_export.enrich_items._group_items_by_type")
-    @patch(_PREVIOUS_DAY_EVENING_ITEMS_PATCH)
-    def test_enrich_uses_previous_day_items_when_today_list_is_empty(
+    @patch.object(enrich_items, "_group_items_by_type")
+    @patch.object(enrich_items, "_get_recently_published_planning_items")
+    @patch.object(enrich_items, "datetime", wraps=datetime)
+    def test_enrich_uses_recent_items_when_selection_is_empty(
         self,
-        mock_get_previous_day_evening_items,
+        clock,
+        mock_get_recent_items,
         mock_group_items_by_type,
     ):
-        mock_get_previous_day_evening_items.return_value = [{"_id": "late-1"}]
-        mock_group_items_by_type.return_value = {
-            "oikaisut": [{"_id": "late-1"}],
+        clock.now.return_value = _WINTER_WINDOW[1]
+        mock_get_recent_items.return_value = [{"_id": "late-1"}]
+        row = {"_id": "late-1", "corrected_published_item": {"_id": "notice"}}
+        mock_group_items_by_type.side_effect = lambda items, *args: {
+            "oikaisut": [row] if items else [],
             "korjaukset": [],
         }
 
         result = enrich_items.enrich_oikaisut_korjaukset_for_export([])
 
-        mock_get_previous_day_evening_items.assert_called_once_with([])
+        mock_get_recent_items.assert_called_once_with(_WINTER_WINDOW)
         self.assertEqual(
-            {"oikaisut": [{"_id": "late-1"}], "korjaukset": []},
+            {"oikaisut": [row], "korjaukset": []},
             result,
         )
-        mock_group_items_by_type.assert_called_once_with([{"_id": "late-1"}])
+        mock_group_items_by_type.assert_any_call([{"_id": "late-1"}], _WINTER_WINDOW)
 
-    @patch(
-        "stt.oikaisut_korjaukset_export.enrich_items."
-        "get_planning_items_with_published_corrections_between"
-    )
-    def test_previous_day_evening_items_use_reference_date_from_rows(
-        self,
-        mock_get_planning_items,
+    @patch.object(mongo_helpers, "get_current_async_app")
+    @patch.object(mongo_helpers, "find_many")
+    @patch.object(enrich_items, "find_many")
+    @patch.object(enrich_items, "datetime", wraps=datetime)
+    def test_recent_publication_lookup_includes_unselected_planning_dates(
+        self, clock, mock_find_related, mock_find_planning, mock_get_app
     ):
-        mock_get_planning_items.return_value = []
+        start, end = _WINTER_WINDOW
+        clock.now.return_value = end
+        publication_filter = {
+            "profile": {"$ne": "nettiuutinen"},
+            "$or": [
+                {"state": "corrected", "versioncreated": {"$gte": start, "$lt": end}},
+                {
+                    "state": {"$ne": "corrected"},
+                    "genre.qcode": "sttgenre:11",
+                    "firstpublished": {"$gte": start, "$lt": end},
+                },
+            ],
+        }
+        collection = mock_get_app.return_value.wsgi.data.get_mongo_collection.return_value
+        oikaisu_plan = {"_id": "oikaisu", "planning_date": datetime(2026, 1, 12, tzinfo=timezone.utc)}
+        korjaus_plan = {"_id": "korjaus", "planning_date": datetime(2026, 1, 16, tzinfo=timezone.utc)}
+        collection.aggregate.return_value = [{"_id": "oikaisu"}, {"_id": "korjaus"}]
+        mock_find_planning.return_value = [oikaisu_plan.copy(), korjaus_plan.copy()]
+        oikaisu = {
+            "state": "published",
+            "genre": [{"qcode": "sttgenre:11"}],
+            "firstpublished": start,
+        }
+        corrected = {
+            "state": "corrected",
+            "firstpublished": datetime(2026, 1, 14, 16, tzinfo=timezone.utc),
+            "versioncreated": datetime(2026, 1, 15, 1, tzinfo=timezone.utc),
+        }
+        mock_find_related.side_effect = [
+            [],
+            [{"item_id": "notice"}],
+            [oikaisu],
+            [{"item_id": "story"}],
+            [corrected],
+        ]
 
-        enrich_items._get_previous_day_evening_items(
-            [{"planning_date": "2026-01-15T00:00:00+0000"}]
+        result = enrich_items.enrich_oikaisut_korjaukset_for_export(
+            [{"_id": "selected", "planning_date": datetime(2026, 2, 14, tzinfo=timezone.utc)}]
         )
 
-        mock_get_planning_items.assert_called_once_with(
-            datetime(2026, 1, 14, 18, 0, 0, tzinfo=timezone.utc),
-            datetime(2026, 1, 14, 22, 0, 0, tzinfo=timezone.utc),
-            projection={
-                "_id": 1,
-                "anpa_category": 1,
-                "internal_coverages": 1,
-                "planning_date": 1,
-                "priority": 1,
-                "slugline": 1,
-                "state": 1,
-            },
+        self.assertEqual({"$match": publication_filter}, collection.aggregate.call_args.args[0][0])
+        self.assertEqual(
+            ("planning", {"_id": {"$in": ["oikaisu", "korjaus"]}}),
+            mock_find_planning.call_args.args,
+        )
+        published_lookups = [
+            record for record in mock_find_related.call_args_list if record.args[0] == "published"
+        ]
+        self.assertEqual(
+            [{"item_id": "notice", **publication_filter}, {"item_id": "story", **publication_filter}],
+            [record.args[1] for record in published_lookups],
+        )
+        self.assertEqual(1, published_lookups[1].kwargs["projection"]["versioncreated"])
+        self.assertEqual(
+            [{**oikaisu_plan, "corrected_published_item": oikaisu}], result["oikaisut"]
+        )
+        self.assertEqual(
+            [{**korjaus_plan, "corrected_published_item": corrected}], result["korjaukset"]
         )
 
 
